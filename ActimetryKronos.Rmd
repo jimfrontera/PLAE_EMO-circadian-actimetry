@@ -1,0 +1,207 @@
+---
+title: "Untitled"
+author: "JOM"
+date: "2026-03-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+# =============================================================================
+# Circadian Rhythm Analysis: Two-Group Comparison with {kronos} v1.0.0
+# Groups: CONTROL (C1-C5) vs PLAE (PLAE1-PLAE5)
+# Design: 5 animals per group | 24 timepoints/day | 6 days
+# Input:  your_data.xlsx  (columns: UniqueID, Group, Day, Timepoint, Activity)
+# =============================================================================
+
+# --- 0. Packages -------------------------------------------------------------
+if (!requireNamespace("kronos",  quietly = TRUE)) install.packages("kronos",  repos = "https://cloud.r-project.org")
+if (!requireNamespace("readxl",  quietly = TRUE)) install.packages("readxl",  repos = "https://cloud.r-project.org")
+if (!requireNamespace("dplyr",   quietly = TRUE)) install.packages("dplyr",   repos = "https://cloud.r-project.org")
+if (!requireNamespace("ggplot2", quietly = TRUE)) install.packages("ggplot2", repos = "https://cloud.r-project.org")
+
+library(kronos)
+library(readxl)
+library(dplyr)
+library(ggplot2)
+
+# --- 1. Load Data ------------------------------------------------------------
+df <- read_excel("P70.xlsx")
+
+# Extract true animal ID from UniqueID (e.g. "C1-1" -> "C1", "PLAE1-1" -> "PLAE1")
+df <- df |>
+  mutate(Animal = sub("-\\d+$", "", UniqueID))
+
+cat("Animals found:\n")
+print(sort(unique(df$Animal)))
+cat("\nGroups found:", unique(df$Group), "\n")
+cat("Days:", sort(unique(df$Day)), "\n")
+cat("Timepoints:", min(df$Timepoint), "to", max(df$Timepoint), "\n")
+cat("Total rows:", nrow(df), "\n\n")
+
+# --- 2. Average Activity Across Days -----------------------------------------
+df_avg <- df |>
+  group_by(Animal, Group, Timepoint) |>
+  summarise(Activity = mean(Activity, na.rm = TRUE), .groups = "drop")
+
+cat("Rows after averaging across days:", nrow(df_avg),
+    "(expected:", length(unique(df$Animal)) * 24, ")\n\n")
+
+# --- 3. Fit Cosinor Model ----------------------------------------------------
+output <- kronos(
+  formula  = Activity ~ time(Timepoint) + Group,
+  data     = df_avg,
+  period   = 24,
+  verbose  = TRUE,
+  pairwise = TRUE
+)
+
+# --- 4. Extract Results ------------------------------------------------------
+cat("\n--- Groupwise circadian statistics ---\n")
+group_stats <- getKronos_groupwise(output)
+print(group_stats)
+
+cat("\n--- Pairwise comparison (CONTROL vs PLAE) ---\n")
+pairwise_stats <- getKronos_pairwise(output)
+print(pairwise_stats)
+
+cat("\n--- Model coefficients ---\n")
+print(getKronos_fit(output))
+
+# --- 5. Plots ----------------------------------------------------------------
+
+# Rename CONTROL to Water for display
+df_avg <- df_avg |>
+  mutate(Group = recode(Group, "CONTROL" = "Water"))
+
+# Group colours: Water = grey, PLAE = red
+group_colours <- c("Water" = "#999999", "PLAE" = "#CC0000")
+#group_colours <- c("Water" = "#C8C8C8", "PLAE" = "#E86060")
+
+# Also recode ci_data after it is created (done below after df_avg grouping)
+
+# 5a. Standard sinusoid with individual points, error bars, coloured borders
+p_sinusoid <- gg_kronos_sinusoid(output) +
+  # Re-apply colour so error bar lines and point borders match fill colour
+  scale_colour_manual(values = group_colours) +
+  scale_fill_manual(values   = group_colours) +
+  labs(
+    title    = "Circadian Activity Rhythms",
+    subtitle = "Cosinor fit +/- 95% CI  |  Water vs PLAE",
+    x        = "Zeitgeber Time (ZT, hours)",
+    y        = "Mean Activity",
+    colour   = "Group",
+    fill     = "Group"
+  ) +
+  scale_x_continuous(breaks = seq(0, 24, by = 6), limits = c(0, 24)) +
+  theme_bw(base_size = 13)
+
+# 5b. Clean sinusoid — curves + CI ribbon only, no individual points or error bars
+# getKronos_trace() columns: Timepoint, y_hat, unique_group (no se column)
+# Compute 95% CI manually from the averaged per-animal data
+trace_data <- getKronos_trace(output) |>
+  mutate(unique_group = recode(unique_group, "CONTROL" = "Water"))
+
+ci_data <- df_avg |>
+  group_by(Group, Timepoint) |>
+  summarise(
+    mean_act = mean(Activity),
+    se_act   = sd(Activity) / sqrt(n()),
+    .groups  = "drop"
+  ) |>
+  rename(unique_group = Group)
+
+# Join CI onto trace
+trace_data <- trace_data |>
+  left_join(ci_data, by = c("unique_group", "Timepoint"))
+
+p_sinusoid_clean <- ggplot(trace_data,
+    aes(x = Timepoint, y = y_hat, colour = unique_group, fill = unique_group)) +
+  # Shaded night phase (ZT 12-24)
+  annotate("rect", xmin = 12, xmax = 24, ymin = -Inf, ymax = Inf,
+           alpha = 0.12, fill = "grey30") +
+  # Error bars from observed data (same colour as group)
+  geom_errorbar(
+    data = ci_data,
+    aes(x = Timepoint, y = mean_act,
+        ymin = mean_act - 1.96 * se_act,
+        ymax = mean_act + 1.96 * se_act,
+        colour = unique_group),
+    width = 0.4, linewidth = 0.6, alpha = 0.7
+  ) +
+  # Mean points (filled, border same colour as group)
+  geom_point(
+    data = ci_data,
+    aes(x = Timepoint, y = mean_act,
+        colour = unique_group, fill = unique_group),
+    shape = 21, size = 3, stroke = 0.8
+  ) +
+  # Fitted cosinor curve on top
+  geom_line(linewidth = 1.2) +
+  scale_colour_manual(values = group_colours) +
+  scale_fill_manual(values   = group_colours) +
+  scale_x_continuous(breaks = seq(0, 24, by = 6), limits = c(0, 24)) +
+  labs(
+    title    = "Circadian Activity Rhythms",
+    subtitle = "Cosinor fit +/- 95% CI  |  Water vs PLAE",
+    x        = "Zeitgeber Time (ZT, hours)",
+    y        = "Mean Activity",
+    colour   = "Group",
+    fill     = "Group"
+  ) +
+  theme_bw(base_size = 13)
+
+# 5c. Acrophase wheel
+p_circle <- gg_kronos_circle(output) +
+  labs(
+    title    = "Acrophase Wheel",
+    subtitle = "Angle = peak time | Arrow length = amplitude"
+  ) +
+  theme_bw(base_size = 13)
+
+ggsave("kronos_sinusoid.png",       p_sinusoid,       width = 6, height = 7, dpi = 150)
+ggsave("kronos_sinusoid_clean.png", p_sinusoid_clean, width = 6, height = 7, dpi = 150)
+ggsave("kronos_circle.png",         p_circle,         width = 6, height = 6, dpi = 150)
+cat("\nPlots saved: kronos_sinusoid.png | kronos_sinusoid_clean.png | kronos_circle.png\n")
+
+# --- 6. Export Results -------------------------------------------------------
+write.csv(group_stats, "kronos_groupwise_stats.csv", row.names = FALSE)
+
+# Pairwise: preserve row names as a Term column
+pairwise_labeled <- cbind(
+  Term = c("Intercept", "Cosine", "Sine", "Cosine:Group", "Sine:Group", "Residuals"),
+  as.data.frame(pairwise_stats)
+)
+write.csv(pairwise_labeled, "kronos_pairwise_stats.csv", row.names = FALSE)
+cat("Results saved: kronos_groupwise_stats.csv | kronos_pairwise_stats.csv\n")
+
+
+# Extract coefficients
+cf <- coef(getKronos_fit(output))
+
+# Coefficients for each group
+intercept_PLAE  <- cf["GroupPLAE"]
+intercept_Water <- cf["GroupWater"]
+
+cos_PLAE  <- cf["Timepoint_cos"]
+sin_PLAE  <- cf["Timepoint_sin"]
+
+cos_Water <- cf["Timepoint_cos"] + cf["GroupWater:Timepoint_cos"]
+sin_Water <- cf["Timepoint_sin"] + cf["GroupWater:Timepoint_sin"]
+
+# Reconstruct fitted curve at each measured timepoint
+timepoints <- sort(unique(df_avg$Timepoint))
+
+curve_wide <- data.frame(
+  Timepoint   = timepoints,
+  PLAE        = intercept_PLAE  + cos_PLAE  * cos(2 * pi * timepoints / 24) +
+                                  sin_PLAE  * sin(2 * pi * timepoints / 24),
+  Water       = intercept_Water + cos_Water * cos(2 * pi * timepoints / 24) +
+                                  sin_Water * sin(2 * pi * timepoints / 24)
+)
+
+write.csv(curve_wide, "kronos_sinusoid_curve.csv", row.names = FALSE)
+print(curve_wide)
+
+print(getKronos_fit(output))
+
+```
